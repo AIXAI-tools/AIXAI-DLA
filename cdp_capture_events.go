@@ -166,6 +166,10 @@ func (capture *cdpCapture) onLoadingFailed(p map[string]interface{}, reqID strin
 }
 
 func (capture *cdpCapture) onLoadingFinished(p map[string]interface{}, reqID string) {
+	if capture.docOnly {
+		capture.onPageDocumentFinished(reqID)
+		return
+	}
 	if !capture.isTikTokDrama {
 		capture.stateMu.Lock()
 		st := capture.states[reqID]

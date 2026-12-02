@@ -36,6 +36,10 @@ func (capture *cdpCapture) navigate() error {
 	if err := capture.b.send("Page.navigate", map[string]interface{}{"url": capture.rawURL}); err != nil {
 		return err
 	}
+	if capture.docOnly {
+		capture.a.postStatus("狀態：正在用瀏覽器開啟網頁…")
+		return nil
+	}
 	capture.a.postLog("✓ DevTools 網路監聽已先於目標頁面啟用；正在等待播放器的實際媒體請求。\r\n")
 	if capture.isTikTokDrama {
 		capture.a.postStatus("狀態：已登入，正在取得本集影片…")

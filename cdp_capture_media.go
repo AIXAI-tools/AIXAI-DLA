@@ -113,6 +113,9 @@ type cdpCapture struct {
 	staticKeys    map[string]bool
 	redirectFrom  map[string][]string
 	docRead       bool
+	// docOnly: this visit only reads the page document (page_browser_read.go).
+	docOnly bool
+	docCh   chan browserPageDoc
 
 	navEvents                   int64
 	maxWait                     time.Duration

@@ -285,6 +285,22 @@ func (a *app) runGenericWebPageFallback(ctx context.Context, rawURL string, mode
 	if err != nil {
 		return fmt.Errorf("讀取網頁失敗：%w", err)
 	}
+	if isBrowserCheckPage(body) {
+		// The site answered with its "checking your browser" page: read the
+		// real page in the capture browser (page_browser_read.go).
+		a.postLog("ℹ 網站先回應「正在檢查瀏覽器」頁面，改用擷取用瀏覽器開啟網頁讀取分集資料。\r\n")
+		if b, u, berr := a.readPageWithBrowser(ctx, rawURL); berr == nil {
+			body, finalURL = b, u
+			a.postLog("✓ 已從瀏覽器取得網頁內容。\r\n")
+			a.diagNote("網頁內容改由瀏覽器讀取 ✓")
+		} else {
+			if a.stopRequested.Load() || ctx.Err() != nil {
+				return errStopped
+			}
+			a.postLog("⚠ 用瀏覽器讀取網頁失敗，改用其他方式：" + firstLine(berr.Error()) + "\r\n")
+			a.diagNote("網頁內容改由瀏覽器讀取 ✗ " + diagErrorText(berr))
+		}
+	}
 	// try downloads one candidate and checks its file; a file that fails the
 	// check sends the loop on to the next candidate. A video that passed gets
 	// the page's separate subtitle files (page_subtitles.go).
