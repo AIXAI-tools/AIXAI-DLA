@@ -296,7 +296,21 @@ func normalizeInputURL(raw string) (string, error) {
 			u.Path = "/" + parts[0] + "/video"
 		}
 	}
+	if host == "bilibili.com" || host == "m.bilibili.com" {
+		u.Path = stripBilibiliLocale(u.Path)
+	}
 	return u.String(), nil
+}
+
+// bilibiliLocaleRe 比對影片網址裡的語系路徑，例如 /zh-Hant/video/…。
+var bilibiliLocaleRe = regexp.MustCompile(`^/[a-z]{2}(?:-[A-Za-z]{2,4})?(/(?:video|bangumi)/.*)$`)
+
+// stripBilibiliLocale 拿掉語系路徑：解析器只認 /video/…，帶語系會退回通用解析而失敗。
+func stripBilibiliLocale(path string) string {
+	if m := bilibiliLocaleRe.FindStringSubmatch(path); m != nil {
+		return m[1]
+	}
+	return path
 }
 
 func allDigits(s string) bool {
