@@ -84,16 +84,58 @@ func withEpisodeLabel(name, label string) string {
 	return safeWindowsBaseName(string(r) + label)
 }
 
+// userSetRetries reports whether the user's extra arguments already set
+// --retries or -R; site-specific retry defaults then leave it alone.
+func userSetRetries(extra []string) bool {
+	for _, tok := range extra {
+		if tok == "--" {
+			break
+		}
+		if tok == "--retries" || strings.HasPrefix(tok, "--retries=") || tok == "-R" || strings.HasPrefix(tok, "-R") {
+			return true
+		}
+	}
+	return false
+}
+
+// userSetRetrySleep reports whether the user's extra arguments already set
+// --retry-sleep; site-specific retry sleep defaults then leave it alone.
+func userSetRetrySleep(extra []string) bool {
+	for _, tok := range extra {
+		if tok == "--" {
+			break
+		}
+		if tok == "--retry-sleep" || strings.HasPrefix(tok, "--retry-sleep=") {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *app) buildArgs(rawURL string, mode int, formatID, output string, cfg settings) ([]string, error) {
+	extra, err := splitArgs(cfg.ExtraArgs)
+	if err != nil {
+		return nil, fmt.Errorf("進階參數格式錯誤：%w", err)
+	}
 	collection := mode == 2 || isCollectionURL(rawURL)
+	retries := "10"
+	httpRetrySleep := "http:exp=1:20"
+	if classifySiteURL(rawURL) == "bilibili" {
+		if !userSetRetries(extra) {
+			retries = "3"
+		}
+		if !userSetRetrySleep(extra) {
+			httpRetrySleep = "http:exp=1:2"
+		}
+	}
 	args := []string{
 		"--ignore-config",
 		"--newline", "--no-colors", "--encoding", "utf-8",
 		"--windows-filenames",
 		"--continue", "--part",
-		"--retries", "10",
+		"--retries", retries,
 		"--fragment-retries", "20",
-		"--retry-sleep", "http:exp=1:20",
+		"--retry-sleep", httpRetrySleep,
 		"--retry-sleep", "fragment:exp=1:20",
 		"--ffmpeg-location", a.binDir,
 		"--js-runtimes", "deno:" + a.denoPath,
@@ -121,10 +163,6 @@ func (a *app) buildArgs(rawURL string, mode int, formatID, output string, cfg se
 		args = append(args, "--yes-playlist", "--no-abort-on-error")
 	} else if cfg.NoPlaylist && mode != 2 {
 		args = append(args, "--no-playlist")
-	}
-	extra, err := splitArgs(cfg.ExtraArgs)
-	if err != nil {
-		return nil, fmt.Errorf("進階參數格式錯誤：%w", err)
 	}
 	args = append(args, extra...)
 

@@ -24,6 +24,7 @@ type browserCaptureEvent struct {
 	Initiator       string            `json:"initiator"`
 	RequestHeaders  map[string]string `json:"requestHeaders"`
 	ResponseHeaders map[string]string `json:"responseHeaders"`
+	Status          int               `json:"status"`
 	// Refused: the server refused this manifest to the browser.
 	Refused bool `json:"refused"`
 }
@@ -58,6 +59,15 @@ type browserMediaCandidate struct {
 	// Subtitles are the subtitle files the page offered for this video
 	// (page_subtitles.go); they are saved next to the downloaded file.
 	Subtitles []pageSubtitle
+	// AudioURL and AudioLength hold the companion audio track for a split
+	// DASH pair; DASHTracks keeps all whole-file .m4s tracks seen in this capture.
+	AudioURL    string
+	AudioLength int64
+	DASHTracks  []dashTrack
+}
+
+func (c browserMediaCandidate) isDASHPair() bool {
+	return c.Kind == "DASH-Pair"
 }
 
 // maxCaptureAlternates limits how many other captured streams are tried.

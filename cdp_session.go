@@ -54,19 +54,45 @@ type cdpBrowser struct {
 	scale float64
 }
 
-func (b *cdpBrowser) rawCall(method string, params map[string]interface{}, session string) (chan cdpWireMessage, error) {
+func (b *cdpBrowser) rawCallWithID(method string, params map[string]interface{}, session string) (int, chan cdpWireMessage, error) {
 	b.idMu.Lock()
 	id := b.nextID
 	b.nextID++
 	ch := make(chan cdpWireMessage, 1)
 	b.pending[id] = ch
 	b.idMu.Unlock()
-	return ch, b.conn.WriteJSON(cdpCommand(id, method, params, session))
+	if err := b.conn.WriteJSON(cdpCommand(id, method, params, session)); err != nil {
+		b.clearPending(id, ch)
+		return id, nil, err
+	}
+	return id, ch, nil
 }
 
-func (b *cdpBrowser) await(ch chan cdpWireMessage, err error, timeout time.Duration) (cdpWireMessage, error) {
+func (b *cdpBrowser) clearPending(id int, ch chan cdpWireMessage) {
+	if ch == nil {
+		return
+	}
+	b.idMu.Lock()
+	if b.pending[id] == ch {
+		delete(b.pending, id)
+	}
+	b.idMu.Unlock()
+}
+
+func (b *cdpBrowser) rawCall(method string, params map[string]interface{}, session string) (chan cdpWireMessage, error) {
+	_, ch, err := b.rawCallWithID(method, params, session)
+	return ch, err
+}
+
+func (b *cdpBrowser) awaitContext(ctx context.Context, id int, ch chan cdpWireMessage, err error, timeout time.Duration) (cdpWireMessage, error) {
 	if err != nil {
 		return cdpWireMessage{}, err
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	var done <-chan struct{}
+	if ctx != nil {
+		done = ctx.Done()
 	}
 	select {
 	case reply := <-ch:
@@ -74,17 +100,26 @@ func (b *cdpBrowser) await(ch chan cdpWireMessage, err error, timeout time.Durat
 			return reply, fmt.Errorf("DevTools：%v", reply.Error["message"])
 		}
 		return reply, nil
-	case <-time.After(timeout):
+	case <-done:
+		b.clearPending(id, ch)
+		return cdpWireMessage{}, ctx.Err()
+	case <-timer.C:
+		b.clearPending(id, ch)
 		return cdpWireMessage{}, errors.New("DevTools 回應逾時")
 	case <-b.readerDone:
+		b.clearPending(id, ch)
 		return cdpWireMessage{}, errors.New("瀏覽器已關閉")
 	}
 }
 
+func (b *cdpBrowser) await(ch chan cdpWireMessage, err error, timeout time.Duration) (cdpWireMessage, error) {
+	return b.awaitContext(context.Background(), 0, ch, err, timeout)
+}
+
 // browserCall runs a browser-level command (Target.*, Browser.*) and waits.
 func (b *cdpBrowser) browserCall(method string, params map[string]interface{}) (cdpWireMessage, error) {
-	ch, err := b.rawCall(method, params, "")
-	return b.await(ch, err, 8*time.Second)
+	id, ch, err := b.rawCallWithID(method, params, "")
+	return b.awaitContext(context.Background(), id, ch, err, 8*time.Second)
 }
 
 // sendWithReply sends a command to the attached page session.
@@ -94,8 +129,13 @@ func (b *cdpBrowser) sendWithReply(method string, params map[string]interface{})
 
 // pageCall sends a page-session command and waits for its reply.
 func (b *cdpBrowser) pageCall(method string, params map[string]interface{}) (cdpWireMessage, error) {
-	ch, err := b.sendWithReply(method, params)
-	return b.await(ch, err, 10*time.Second)
+	return b.pageCallContext(context.Background(), method, params, 10*time.Second)
+}
+
+// pageCallContext sends a page-session command and waits up to timeout or ctx cancellation.
+func (b *cdpBrowser) pageCallContext(ctx context.Context, method string, params map[string]interface{}, timeout time.Duration) (cdpWireMessage, error) {
+	id, ch, err := b.rawCallWithID(method, params, b.session())
+	return b.awaitContext(ctx, id, ch, err, timeout)
 }
 
 func (b *cdpBrowser) send(method string, params map[string]interface{}) error {

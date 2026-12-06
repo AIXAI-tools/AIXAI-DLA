@@ -34,6 +34,19 @@ type urlRun struct {
 	notServed        bool
 	antiBot          bool
 	pageTimeout      bool
+	steps            *recoveryStepFuncs
+}
+
+type recoveryStepFuncs struct {
+	envRefresh   func(error) (error, bool)
+	authRetry    func(error) error
+	backup       func(error) error
+	siteCompat   func(error) error
+	antiBot      func(error) error
+	tiktok       func(error) error
+	captureLogin func(error) error
+	pageTimeout  func(error) error
+	cdnCapture   func(error) error
 }
 
 func (r *urlRun) runItem(i int, rawURL string) (bool, bool, error) {
@@ -42,7 +55,8 @@ func (r *urlRun) runItem(i int, rawURL string) (bool, bool, error) {
 	a.emitTask(i, "running", "")
 	a.postStatus(fmt.Sprintf("狀態：正在處理第 %d/%d 個網址…", i+1, len(urls)))
 	site := classifySiteURL(rawURL)
-	a.lastYtArgs, a.lastYtFiles = nil, nil
+	a.lastYtArgs, a.lastYtAttemptArgs, a.lastYtFiles = nil, nil, nil
+	a.ytDlpPreferredName = ""
 	a.curItem = i
 	a.resetOutputs()
 	a.itemFiles = nil
@@ -61,21 +75,83 @@ func (r *urlRun) runItem(i int, rawURL string) (bool, bool, error) {
 	if done {
 		return false, true, err
 	}
-	err, done = r.stepEnvRefreshRetry(err)
+	err, done = r.runRecoverySteps(err)
 	if done {
 		return false, true, err
 	}
-	err = r.stepAuthRetry(err)
-	err = r.stepBilibiliBackup(err)
-	err = r.stepSiteCompat(err)
-	err = r.stepAntiBotRetry(err)
-	err = r.stepTikTokCrawler(err)
-	err = r.stepCaptureLoginRetry(err)
-	err = r.stepPageTimeoutRetry(err)
 	err = r.stepExtractorFallback(err)
 	err = r.stepUnsupportedFallback(err)
 	err = r.stepFinishSuccess(err)
 	return false, false, err
+}
+
+func (r *urlRun) shouldUseCDN567Shortcut(err error) bool {
+	return err != nil && !r.cfg.SubtitlesOnly && !r.a.stopRequested.Load() && shouldFastCaptureAfterCDN567(r.site, err)
+}
+
+func (r *urlRun) runRecoverySteps(err error) (error, bool) {
+	envRefresh := r.stepEnvRefreshRetry
+	authRetry := r.stepAuthRetry
+	backup := r.stepBilibiliBackup
+	siteCompat := r.stepSiteCompat
+	antiBot := r.stepAntiBotRetry
+	tiktok := r.stepTikTokCrawler
+	captureLogin := r.stepCaptureLoginRetry
+	pageTimeout := r.stepPageTimeoutRetry
+	cdnCapture := r.stepCDNRefusedCapture
+	if r.steps != nil {
+		if r.steps.envRefresh != nil {
+			envRefresh = r.steps.envRefresh
+		}
+		if r.steps.authRetry != nil {
+			authRetry = r.steps.authRetry
+		}
+		if r.steps.backup != nil {
+			backup = r.steps.backup
+		}
+		if r.steps.siteCompat != nil {
+			siteCompat = r.steps.siteCompat
+		}
+		if r.steps.antiBot != nil {
+			antiBot = r.steps.antiBot
+		}
+		if r.steps.tiktok != nil {
+			tiktok = r.steps.tiktok
+		}
+		if r.steps.captureLogin != nil {
+			captureLogin = r.steps.captureLogin
+		}
+		if r.steps.pageTimeout != nil {
+			pageTimeout = r.steps.pageTimeout
+		}
+		if r.steps.cdnCapture != nil {
+			cdnCapture = r.steps.cdnCapture
+		}
+	}
+	if r.shouldUseCDN567Shortcut(err) {
+		// Post-extraction HTTP 567 from the media server rejects non-browser
+		// clients; skip environment refresh and general retries, keeping only
+		// backup stream check (when applicable) before in-page browser capture.
+		err = backup(err)
+		if err != nil && !r.notServed && !r.a.stopRequested.Load() {
+			r.a.postLog("→ 媒體伺服器拒絕一般下載連線，略過一般重試，直接改用瀏覽器頁面內下載。\r\n")
+		}
+		err = cdnCapture(err)
+		return err, false
+	}
+	err, done := envRefresh(err)
+	if done {
+		return err, true
+	}
+	err = authRetry(err)
+	err = backup(err)
+	err = siteCompat(err)
+	err = antiBot(err)
+	err = tiktok(err)
+	err = captureLogin(err)
+	err = pageTimeout(err)
+	err = cdnCapture(err)
+	return err, false
 }
 
 func (r *urlRun) stepDirectPipeline() (bool, bool, error) {
@@ -420,6 +496,31 @@ func (r *urlRun) stepPageTimeoutRetry(err error) error {
 		pageTimeout = isPageTimeout(err)
 	}
 	r.pageTimeout = pageTimeout
+	return err
+}
+
+func (r *urlRun) stepCDNRefusedCapture(err error) error {
+	a, ctx, mode, formatID, output, cfg := r.a, r.ctx, r.mode, r.formatID, r.output, r.cfg
+	rawURL, site, notServed := r.rawURL, r.site, r.notServed
+	// When extraction succeeded but the media server refused non-browser
+	// clients, ask yt-dlp which formats and output name it chose, fetch those
+	// inside the capture browser page, and fall back to the player's pair if
+	// needed.
+	if err != nil && !a.stopRequested.Load() && !cfg.SubtitlesOnly && shouldCaptureAfterCDNRefusal(site, err, notServed) {
+		a.postLog("⚠ 媒體伺服器拒絕一般下載連線，改用瀏覽器開啟頁面並由頁面內下載。\r\n")
+		a.postStatus("狀態：媒體伺服器拒絕一般連線，正在改用瀏覽器擷取…")
+		a.diagBegin("瀏覽器擷取")
+		captureErr := a.runCDNRefusedInPageCapture(ctx, rawURL, mode, formatID, output, cfg)
+		a.diagEnd(captureErr)
+		if captureErr == nil {
+			err = nil
+			a.postLog("✓ 瀏覽器頁面內下載流程完成。\r\n")
+		} else if errors.Is(captureErr, errStopped) {
+			err = captureErr
+		} else {
+			err = &commandRunError{Cause: captureErr, Summary: "媒體伺服器拒絕一般連線，改用瀏覽器擷取也未成功。\n\n原錯誤：" + firstLine(err.Error()) + "\n瀏覽器擷取：" + firstLine(captureErr.Error())}
+		}
+	}
 	return err
 }
 

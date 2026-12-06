@@ -12,23 +12,43 @@ import (
 // captureMediaWithCDP opens one page in the shared capture browser and waits
 // for its real media stream.
 func (a *app) captureMediaWithCDP(ctx context.Context, rawURL, cookieFile string) (browserMediaCandidate, error) {
+	c, sess, err := a.captureMediaWithCDPSession(ctx, rawURL, cookieFile, false)
+	if sess != nil {
+		sess.close()
+	}
+	return c, err
+}
+
+// captureMediaWithCDPSession opens one page in the shared capture browser and
+// waits for its media stream. When keepOnDASH is true and a split DASH pair is
+// captured, ownership of the loaded tab and capture semaphore is handed to the
+// returned captureSession so the caller can fetch the tracks inside the page.
+func (a *app) captureMediaWithCDPSession(ctx context.Context, rawURL, cookieFile string, keepOnDASH bool) (browserMediaCandidate, *captureSession, error) {
 	// One capture browser serves every task: tasks take turns using it.
 	select {
 	case a.captureSem <- struct{}{}:
 	case <-ctx.Done():
-		return browserMediaCandidate{}, ctx.Err()
+		return browserMediaCandidate{}, nil, ctx.Err()
 	}
-	defer func() { <-a.captureSem }()
+	released := false
+	releaseSem := func() {
+		if !released {
+			released = true
+			<-a.captureSem
+		}
+	}
+	defer releaseSem()
 	capture, err := newCDPCapture(a, ctx, rawURL, cookieFile)
 	if err != nil {
-		return browserMediaCandidate{}, err
+		return browserMediaCandidate{}, nil, err
 	}
 	if err := capture.preparePage(); err != nil {
-		return browserMediaCandidate{}, err
+		return browserMediaCandidate{}, nil, err
 	}
+	keepTab := false
 	defer func() {
 		capture.b.setHandler(nil)
-		if capture.b.alive() {
+		if !keepTab && capture.b.alive() {
 			capture.b.navigateBlank() // stop playback and media traffic between episodes
 			if capture.b.visible {
 				capture.b.hide()
@@ -36,7 +56,7 @@ func (a *app) captureMediaWithCDP(ctx context.Context, rawURL, cookieFile string
 		}
 	}()
 	if err := capture.navigate(); err != nil {
-		return browserMediaCandidate{}, err
+		return browserMediaCandidate{}, nil, err
 	}
 	capture.maxWait = 45 * time.Second
 	if capture.isTikTokDrama {
@@ -64,7 +84,20 @@ func (a *app) captureMediaWithCDP(ctx context.Context, rawURL, cookieFile string
 			capture.a.emit("login", map[string]interface{}{"waiting": false})
 		}
 	}()
-	return capture.waitForStream()
+	candidate, err := capture.waitForStream()
+	if err != nil {
+		return browserMediaCandidate{}, nil, err
+	}
+	if keepOnDASH && candidate.isDASHPair() && capture.b.alive() {
+		keepTab = true
+		released = true
+		sess := &captureSession{
+			b:       capture.b,
+			release: func() { <-a.captureSem },
+		}
+		return candidate, sess, nil
+	}
+	return candidate, nil, nil
 }
 
 // cdpCapture owns one capture's shared state. Event and body-reader methods
@@ -117,6 +150,9 @@ type cdpCapture struct {
 	docOnly bool
 	docCh   chan browserPageDoc
 
+	dashMu sync.Mutex
+	dash   *dashTrackCollector
+
 	navEvents                   int64
 	maxWait                     time.Duration
 	deadline, hint, silentCheck *time.Timer
@@ -168,5 +204,6 @@ func newCDPCapture(a *app, ctx context.Context, rawURL, cookieFile string) (*cdp
 	capture.sharedAddress = capture.a.episodeGuard != nil
 	capture.staticKeys = map[string]bool{}
 	capture.redirectFrom = map[string][]string{}
+	capture.dash = newDASHTrackCollector()
 	return capture, nil
 }

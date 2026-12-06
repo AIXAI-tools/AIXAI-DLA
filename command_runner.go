@@ -57,6 +57,7 @@ func (a *app) runExternalCommand(ctx context.Context, exePath string, args []str
 	a.lastYtArgs, a.lastYtFiles, a.lastYtSubs = nil, nil, nil
 	if isYtDlp {
 		a.lastYtArgs = append([]string(nil), args...)
+		a.lastYtAttemptArgs = append([]string(nil), args...)
 		a.lastYtGeneric = false
 		a.lastYtErrors = ytRunErrors{}
 	}

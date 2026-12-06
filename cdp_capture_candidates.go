@@ -26,6 +26,9 @@ func (capture *cdpCapture) isStatic(raw string) bool {
 }
 
 func (capture *cdpCapture) finish(c browserMediaCandidate) browserMediaCandidate {
+	if c.isDASHPair() {
+		c.DASHTracks = capture.dashTracksSnapshot()
+	}
 	c = capture.withPageJSON(c)
 	c.Alternates = captureAlternates(capture.seen, c.URL, func(u string) bool { return capture.isAd(u) || capture.isStatic(u) })
 	// Read now: the tab goes back to a blank page when the capture ends.
@@ -97,12 +100,25 @@ func (capture *cdpCapture) onCandidate(c browserMediaCandidate) (browserMediaCan
 		return browserMediaCandidate{}, nil, false
 	}
 	c.UsedByEpisode = capture.a.episodeGuard.streamUsedBy(c.URL)
-	if key := candidateKey(c.URL); !capture.seenKeys[key] && len(capture.seen) < 40 {
+	if c.isDASHPair() {
+		updated := false
+		for i := range capture.seen {
+			if capture.seen[i].isDASHPair() {
+				capture.seen[i] = c
+				updated = true
+				break
+			}
+		}
+		if !updated && len(capture.seen) < 40 {
+			capture.seen = append(capture.seen, c)
+		}
+	} else if key := candidateKey(c.URL); !capture.seenKeys[key] && len(capture.seen) < 40 {
 		capture.seenKeys[key] = true
 		capture.seen = append(capture.seen, c)
 	}
 	// The page's own fallback video ranks below any other stream.
-	if better := betterCaptureCandidate(c, capture.best); (better && (!capture.isStatic(c.URL) || capture.best.URL == "" || capture.isStatic(capture.best.URL))) ||
+	better := betterCaptureCandidate(c, capture.best) || (c.isDASHPair() && capture.best.isDASHPair() && len(c.DASHTracks) > len(capture.best.DASHTracks))
+	if (better && (!capture.isStatic(c.URL) || capture.best.URL == "" || capture.isStatic(capture.best.URL))) ||
 		(capture.best.URL != "" && capture.isStatic(capture.best.URL) && !capture.isStatic(c.URL)) {
 		capture.best = c
 		if capture.best.Score >= 125 {

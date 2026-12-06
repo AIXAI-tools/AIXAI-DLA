@@ -33,8 +33,15 @@ func (capture *cdpCapture) emitFor(requestID string) {
 	if captureHeader(respHeaders, "content-type") == "" && st.MimeType != "" {
 		respHeaders["content-type"] = st.MimeType
 	}
-	ev := browserCaptureEvent{Kind: "cdp", URL: st.URL, PageURL: capture.rawURL, RequestType: st.RequestType, Initiator: st.Initiator, RequestHeaders: reqHeaders, ResponseHeaders: respHeaders, Refused: st.Refused}
+	ev := browserCaptureEvent{Kind: "cdp", URL: st.URL, PageURL: capture.rawURL, RequestType: st.RequestType, Initiator: st.Initiator, RequestHeaders: reqHeaders, ResponseHeaders: respHeaders, Status: st.Status, Refused: st.Refused}
 	capture.stateMu.Unlock()
+	if c, ok := capture.observeDASHTrack(ev); ok {
+		select {
+		case capture.candidates <- c:
+		default:
+		}
+		return
+	}
 	if c, ok := mediaCandidateScore(ev); ok {
 		select {
 		case capture.candidates <- c:

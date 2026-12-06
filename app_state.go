@@ -186,8 +186,14 @@ type app struct {
 
 	// lastYtArgs / lastYtFiles describe the most recent yt-dlp run (only used
 	// by the worker goroutine) so a truncated result can be fetched again.
-	lastYtArgs  []string
-	lastYtFiles []string
+	// lastYtAttemptArgs keeps the arguments of the most recent yt-dlp attempt
+	// even after failure or a subsequent FFmpeg run (cleared per item).
+	lastYtArgs        []string
+	lastYtAttemptArgs []string
+	lastYtFiles       []string
+	// ytDlpPreferredName overrides capturedFileBase with yt-dlp's chosen file
+	// name while a post-refusal in-page capture is running.
+	ytDlpPreferredName string
 	// lastCmdOutput is the output tail of the most recent external command.
 	lastCmdOutput string
 	// captureKeys are the 16-byte responses the page fetched during the latest

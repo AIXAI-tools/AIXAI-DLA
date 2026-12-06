@@ -52,6 +52,14 @@ func (a *app) captureMediaWithBrowser(ctx context.Context, rawURL, cookieFile st
 	return browserMediaCandidate{}, cdpErr
 }
 
+func (a *app) captureMediaWithBrowserSession(ctx context.Context, rawURL, cookieFile string) (browserMediaCandidate, *captureSession, error) {
+	candidate, sess, cdpErr := a.captureMediaWithCDPSession(ctx, rawURL, cookieFile, true)
+	if cdpErr == nil {
+		return candidate, sess, nil
+	}
+	return browserMediaCandidate{}, nil, cdpErr
+}
+
 func sanitizeCapturedHeader(v string) string {
 	v = strings.ReplaceAll(v, "\r", "")
 	v = strings.ReplaceAll(v, "\n", "")
@@ -75,6 +83,9 @@ func replaceOutputTemplate(args []string, tmpl string) []string {
 func (a *app) capturedFileBase(rawURL string, c browserMediaCandidate, dir string) string {
 	if a.cfg.FileName != "" {
 		return a.cfg.FileName
+	}
+	if base := ytDlpFileBase(a.ytDlpPreferredName, dir); base != "" {
+		return base
 	}
 	n, ep := namingFor(a.cfg), a.sequenceEpisode()
 	if n.custom() && ep > 0 && strings.TrimSpace(c.Title) == "" {
@@ -239,14 +250,25 @@ func (a *app) downloadBrowserCapturedMedia(ctx context.Context, rawURL string, c
 		return a.downloadBrowserCapturedMedia(ctx, rawURL, candidate, mode, formatID, output, cfg)
 	} else {
 		a.postLog("⚠ 已捕捉到真實媒體網址，但 yt-dlp 下載仍失敗；改用 FFmpeg 並重放瀏覽器原始 Request Headers。\r\n")
-		if ffErr := a.downloadCapturedWithFFmpeg(ctx, rawURL, candidate, mode, output); ffErr == nil {
+		ffErr := a.downloadCapturedWithFFmpeg(ctx, rawURL, candidate, mode, output)
+		if ffErr == nil {
 			return nil
-		} else if errors.Is(ffErr, errIncompleteStream) {
+		}
+		if errors.Is(ffErr, errIncompleteStream) {
 			// The reason the stream cannot be saved whole says more than yt-dlp's error.
 			return fmt.Errorf("%w（yt-dlp：%v）", ffErr, err)
-		} else {
-			return fmt.Errorf("已捕捉媒體，但 yt-dlp 與 FFmpeg 都下載失敗：%v；FFmpeg：%w", err, ffErr)
 		}
+		if shouldInPageFallbackSingleCandidate(candidate, err, ffErr, a.lastCmdOutput) && !a.stopRequested.Load() && ctx.Err() == nil {
+			a.postLog("⚠ 媒體伺服器拒絕外部下載工具連線，改於瀏覽器頁面內分段下載。\r\n")
+			if pageErr := a.downloadSingleCandidateInPage(ctx, rawURL, cfg.CookieFile, candidate, mode, output); pageErr == nil {
+				return nil
+			} else if errors.Is(pageErr, errStopped) {
+				return pageErr
+			} else {
+				return fmt.Errorf("已捕捉媒體，但外部下載工具與瀏覽器頁面內下載都失敗：%v；頁面內下載：%w", err, pageErr)
+			}
+		}
+		return fmt.Errorf("已捕捉媒體，但 yt-dlp 與 FFmpeg 都下載失敗：%v；FFmpeg：%w", err, ffErr)
 	}
 }
 
@@ -338,10 +360,11 @@ func hostOnly(raw string) string {
 
 func (a *app) runBrowserCaptureFallback(ctx context.Context, rawURL string, mode int, formatID, output string, cfg settings) error {
 	a.captureMaxShortSide = maxShortSideFor(mode)
-	candidate, err := a.captureMediaWithBrowser(ctx, rawURL, cfg.CookieFile)
+	candidate, sess, err := a.captureMediaWithBrowserSession(ctx, rawURL, cfg.CookieFile)
 	if err != nil {
 		return err
 	}
+	defer sess.close()
 	alternates := candidate.Alternates
 	candidate.Alternates = nil
 	a.diagNote(fmt.Sprintf("擷取到 %d 個串流，選用：%s", len(alternates)+1, describeCaptureCandidate(candidate)))
@@ -358,15 +381,25 @@ func (a *app) runBrowserCaptureFallback(ctx context.Context, rawURL string, mode
 		a.diagNote(fmt.Sprintf("頁面字幕：%d 個", len(subs)))
 	}
 	if cfg.SubtitlesOnly {
+		sess.close()
 		return a.captureSubtitlesOnly(ctx, rawURL, candidate, pageTitle, output, cfg)
 	}
-	candidate = a.upgradeToBestVariant(candidate, mode)
+	if !candidate.isDASHPair() {
+		candidate = a.upgradeToBestVariant(candidate, mode)
+	}
 	// download fetches one captured stream and checks the file.
 	download := func(c browserMediaCandidate) error {
 		c.PageTitle = pageTitle
 		a.resetOutputs()
 		a.lastCaptureFile = ""
-		err := a.downloadBrowserCapturedMedia(ctx, rawURL, c, mode, formatID, output, cfg)
+		var err error
+		if c.isDASHPair() {
+			err = a.downloadDASHPairInPage(ctx, sess, rawURL, c, mode, output)
+			sess.close()
+		} else {
+			sess.close()
+			err = a.downloadBrowserCapturedMedia(ctx, rawURL, c, mode, formatID, output, cfg)
+		}
 		if err == nil && !a.stopRequested.Load() {
 			err = a.finishStep(ctx, mode, cfg, true)
 		}
