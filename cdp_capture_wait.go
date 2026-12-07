@@ -85,7 +85,7 @@ func (capture *cdpCapture) waitForStream() (browserMediaCandidate, error) {
 		case <-capture.ctx.Done():
 			return browserMediaCandidate{}, capture.ctx.Err()
 		case <-capture.b.readerDone:
-			if capture.best.URL != "" && !capture.isAd(capture.best.URL) {
+			if capture.best.URL != "" && !capture.isAd(capture.best.URL) && capture.wrongEpisodeFor(capture.best.URL) == 0 {
 				return capture.finish(capture.best), nil
 			}
 			return browserMediaCandidate{}, errors.New("DevTools 網路監聽中斷（瀏覽器視窗可能被關閉）")
@@ -171,6 +171,23 @@ func (capture *cdpCapture) onHint() (browserMediaCandidate, error, bool) {
 		capture.deadline.Reset(10 * time.Minute)
 		return browserMediaCandidate{}, nil, false
 	}
+	if capture.sharedAddress && !capture.isTikTokDrama && capture.best.URL != "" {
+		capture.waitReads(2 * time.Second)
+		if other := capture.wrongEpisodeFor(capture.best.URL); other > 0 {
+			capture.noteWrongEpisode(capture.best.URL, other)
+			if c, ok := capture.bestPlayable(); ok {
+				capture.best = c
+			} else {
+				capture.best = browserMediaCandidate{}
+			}
+		}
+		if capture.best.URL != "" && capture.onlyStatic() && capture.staticConfirmedEpisode(capture.best.URL) {
+			capture.a.postLog(fmt.Sprintf("✓ 頁面播放資料標明這支串流就是第 %d 集（網頁內建的影片就是這一集）。\r\n", capture.targetEpisode()))
+			capture.awaitSubtitles()
+			capture.awaitHLSKey()
+			return capture.finish(capture.best), nil, true
+		}
+	}
 	if !capture.isTikTokDrama && !capture.reloaded && (capture.best.URL == "" || capture.onlyStatic()) {
 		// Usually the site was just slow: reload the page once before
 		// calling the user.
@@ -225,14 +242,35 @@ func (capture *cdpCapture) onHint() (browserMediaCandidate, error, bool) {
 }
 
 func (capture *cdpCapture) onDeadline() (browserMediaCandidate, error) {
+	if capture.sharedAddress && capture.best.URL != "" {
+		capture.waitReads(2 * time.Second)
+		if other := capture.wrongEpisodeFor(capture.best.URL); other > 0 {
+			capture.noteWrongEpisode(capture.best.URL, other)
+			if c, ok := capture.bestPlayable(); ok {
+				capture.best = c
+			} else {
+				capture.best = browserMediaCandidate{}
+			}
+		}
+	}
 	if capture.best.URL != "" && capture.isStatic(capture.best.URL) {
-		c, ok := capture.notStatic()
-		if !ok && builtInVideoIsEpisode(capture.ctx, capture.rawURL, capture.wantEp, capture.staticSources(capture.best.URL)) {
-			capture.a.postLog(fmt.Sprintf("✓ 網頁內建的影片每一集都不同，就是第 %d 集的影片。\r\n", capture.wantEp))
+		var c browserMediaCandidate
+		var ok bool
+		if capture.staticConfirmedEpisode(capture.best.URL) {
+			capture.a.postLog(fmt.Sprintf("✓ 頁面播放資料標明這支串流就是第 %d 集（網頁內建的影片就是這一集）。\r\n", capture.targetEpisode()))
 			c, ok = capture.best, true
+		} else {
+			c, ok = capture.notStatic()
+			if !ok && builtInVideoIsEpisode(capture.ctx, capture.rawURL, capture.targetEpisode(), capture.staticSources(capture.best.URL)) {
+				capture.a.postLog(fmt.Sprintf("✓ 網頁內建的影片每一集都不同，就是第 %d 集的影片。\r\n", capture.targetEpisode()))
+				c, ok = capture.best, true
+			}
 		}
 		if !ok {
-			return browserMediaCandidate{}, fmt.Errorf("網頁沒有載入第 %d 集的影片，只播放了頁面內建的影片（每一集都相同），為避免存成錯的集數，沒有下載", capture.wantEp)
+			if capture.wrongEpisode > 0 && capture.targetEpisode() > 0 {
+				return browserMediaCandidate{}, fmt.Errorf("網頁播放的是第 %d 集，不是第 %d 集，為避免存成錯的集數，沒有下載", capture.wrongEpisode, capture.targetEpisode())
+			}
+			return browserMediaCandidate{}, fmt.Errorf("網頁沒有載入第 %d 集的影片，只播放了頁面內建的影片（每一集都相同），為避免存成錯的集數，沒有下載", capture.targetEpisode())
 		}
 		capture.best = c
 	}
@@ -240,6 +278,9 @@ func (capture *cdpCapture) onDeadline() (browserMediaCandidate, error) {
 		capture.awaitSubtitles()
 		capture.awaitHLSKey()
 		return capture.finish(capture.best), nil
+	}
+	if capture.wrongEpisode > 0 && capture.targetEpisode() > 0 {
+		return browserMediaCandidate{}, fmt.Errorf("網頁播放的是第 %d 集，不是第 %d 集，為避免存成錯的集數，沒有下載", capture.wrongEpisode, capture.targetEpisode())
 	}
 	if capture.b.networkEvents.Load() == capture.navEvents {
 		capture.a.diagNote("擷取分頁：" + capture.b.tabSummary())

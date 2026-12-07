@@ -86,7 +86,7 @@ func seriesNameFromPath(raw string) string {
 type errEpisodeRepeated struct{ ep, sameAs int }
 
 func (e *errEpisodeRepeated) Error() string {
-	return fmt.Sprintf("第 %d 集下載到的影片與第 %d 集完全相同：這個網頁可能不支援以網址參數指定集數，已停止以免存下重複的影片", e.ep, e.sameAs)
+	return fmt.Sprintf("第 %d 集下載到的影片與第 %d 集完全相同：其中一集可能抓錯了，已停止以免存下重複的影片", e.ep, e.sameAs)
 }
 
 // episodeBatch remembers the files and streams saved by one batch.

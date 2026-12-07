@@ -168,6 +168,7 @@ type cdpCapture struct {
 	seen                    []browserMediaCandidate
 	seenKeys                map[string]bool
 	wantEp                  int
+	wrongEpisode            int
 	staticNoticed, reloaded bool
 	settle                  *time.Timer
 	settleC                 <-chan time.Time

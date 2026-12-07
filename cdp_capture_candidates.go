@@ -25,23 +25,90 @@ func (capture *cdpCapture) isStatic(raw string) bool {
 	return false
 }
 
+func (capture *cdpCapture) targetEpisode() int {
+	if capture.wantEp > 0 {
+		return capture.wantEp
+	}
+	if capture.pageEpisode > 0 {
+		return capture.pageEpisode
+	}
+	return episodeFromQuery(capture.rawURL)
+}
+
+func (capture *cdpCapture) pageJSONEpisode(streamURL string) int {
+	if !capture.sharedAddress || streamURL == "" {
+		return 0
+	}
+	capture.pageJSONMu.Lock()
+	bodies := append([][]byte(nil), capture.pageJSON...)
+	capture.pageJSONMu.Unlock()
+	return pageJSONEpisodeForStream(bodies, streamURL)
+}
+
+// wrongEpisodeFor returns the episode number M != targetEpisode() when the
+// shared-address page's play data names streamURL for another episode, or 0.
+func (capture *cdpCapture) wrongEpisodeFor(streamURL string) int {
+	want := capture.targetEpisode()
+	if !capture.sharedAddress || want <= 0 || streamURL == "" {
+		return 0
+	}
+	if ep := capture.pageJSONEpisode(streamURL); ep > 0 && ep != want {
+		return ep
+	}
+	return 0
+}
+
+// staticConfirmedEpisode reports whether a static stream on a shared-address
+// page is explicitly named as the wanted episode by the page's play JSON.
+func (capture *cdpCapture) staticConfirmedEpisode(streamURL string) bool {
+	want := capture.targetEpisode()
+	if !capture.sharedAddress || want <= 0 || streamURL == "" {
+		return false
+	}
+	return capture.pageJSONEpisode(streamURL) == want
+}
+
+func (capture *cdpCapture) noteWrongEpisode(streamURL string, other int) {
+	capture.wrongEpisode = other
+	if capture.a.rememberFreshStream(streamURL, other) {
+		capture.a.postLog(fmt.Sprintf("ℹ 頁面播放資料標明這支串流屬於第 %d 集（目前要擷取第 %d 集），略過並繼續等待。\r\n", other, capture.targetEpisode()))
+	}
+}
+
 func (capture *cdpCapture) finish(c browserMediaCandidate) browserMediaCandidate {
 	if c.isDASHPair() {
 		c.DASHTracks = capture.dashTracksSnapshot()
 	}
 	c = capture.withPageJSON(c)
-	c.Alternates = captureAlternates(capture.seen, c.URL, func(u string) bool { return capture.isAd(u) || capture.isStatic(u) })
+	c.Alternates = captureAlternates(capture.seen, c.URL, func(u string) bool {
+		return capture.isAd(u) || capture.isStatic(u) || capture.wrongEpisodeFor(u) > 0
+	})
 	// Read now: the tab goes back to a blank page when the capture ends.
 	c.PageTitle = capture.b.pageTitle()
 	return c
 }
 
 // notStatic returns the best stream seen that is not the page's own
-// fallback video (see isStatic).
+// fallback video (see isStatic) and not named for another episode.
 func (capture *cdpCapture) notStatic() (browserMediaCandidate, bool) {
 	var out browserMediaCandidate
 	for _, c := range capture.seen {
-		if !capture.isAd(c.URL) && !capture.isStatic(c.URL) && betterCaptureCandidate(c, out) {
+		if !capture.isAd(c.URL) && !capture.isStatic(c.URL) && capture.wrongEpisodeFor(c.URL) == 0 && betterCaptureCandidate(c, out) {
+			out = c
+		}
+	}
+	return out, out.URL != ""
+}
+
+// bestPlayable returns the best candidate in seen that is not an ad, not named
+// for another episode, and either non-static or confirmed as this episode.
+func (capture *cdpCapture) bestPlayable() (browserMediaCandidate, bool) {
+	if c, ok := capture.notStatic(); ok {
+		return c, true
+	}
+	var out browserMediaCandidate
+	for _, c := range capture.seen {
+		if !capture.isAd(c.URL) && capture.staticConfirmedEpisode(c.URL) && betterCaptureCandidate(c, out) {
 			out = c
 		}
 	}
@@ -97,6 +164,10 @@ func (capture *cdpCapture) onCandidate(c browserMediaCandidate) (browserMediaCan
 		if capture.a.rememberFreshStream(c.URL, other) {
 			capture.a.postLog(fmt.Sprintf("ℹ 頁面預先載入了第 %d 集的串流，先記下來，輪到該集時直接使用。\r\n", other))
 		}
+		return browserMediaCandidate{}, nil, false
+	}
+	if other := capture.wrongEpisodeFor(c.URL); other > 0 {
+		capture.noteWrongEpisode(c.URL, other)
 		return browserMediaCandidate{}, nil, false
 	}
 	c.UsedByEpisode = capture.a.episodeGuard.streamUsedBy(c.URL)
@@ -156,21 +227,36 @@ func (capture *cdpCapture) onSettle() (browserMediaCandidate, error, bool) {
 			return browserMediaCandidate{}, nil, false
 		}
 	}
+	staticConfirmed := false
 	if capture.best.URL != "" && capture.sharedAddress {
 		capture.waitReads(2 * time.Second)
-		if capture.isStatic(capture.best.URL) {
-			if c, ok := capture.notStatic(); ok {
+		if other := capture.wrongEpisodeFor(capture.best.URL); other > 0 {
+			capture.noteWrongEpisode(capture.best.URL, other)
+			if c, ok := capture.bestPlayable(); ok {
+				capture.best = c
+				staticConfirmed = capture.isStatic(c.URL)
+			} else {
+				capture.best = browserMediaCandidate{}
+				return browserMediaCandidate{}, nil, false
+			}
+		} else if capture.isStatic(capture.best.URL) {
+			if capture.staticConfirmedEpisode(capture.best.URL) {
+				staticConfirmed = true
+			} else if c, ok := capture.notStatic(); ok {
 				capture.best = c
 			} else {
 				if !capture.staticNoticed {
 					capture.staticNoticed = true
-					capture.a.postLog(fmt.Sprintf("ℹ 網頁先播放了頁面內建的影片（常是每一集都相同的預覽），先等待播放器載入第 %d 集。\r\n", capture.wantEp))
+					capture.a.postLog(fmt.Sprintf("ℹ 網頁先播放了頁面內建的影片（常是每一集都相同的預覽），先等待播放器載入第 %d 集。\r\n", capture.targetEpisode()))
 				}
 				return browserMediaCandidate{}, nil, false
 			}
 		}
 	}
 	if capture.best.URL != "" {
+		if staticConfirmed {
+			capture.a.postLog(fmt.Sprintf("✓ 頁面播放資料標明這支串流就是第 %d 集（網頁內建的影片就是這一集）。\r\n", capture.targetEpisode()))
+		}
 		capture.a.postLog(fmt.Sprintf("✓ DevTools 捕捉到 %s 媒體（%s）。\r\n", capture.best.Kind, hostOnly(capture.best.URL)))
 		if capture.pageEpisode > 0 && capture.best.EpisodeMatch {
 			capture.a.postLog(fmt.Sprintf("✓ 串流網址與第 %d 集相符。\r\n", capture.pageEpisode))
