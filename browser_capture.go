@@ -375,6 +375,9 @@ func (a *app) runBrowserCaptureFallback(ctx context.Context, rawURL string, mode
 		}
 		a.diagNote("其他串流：" + describeCaptureCandidate(alt))
 	}
+	if mode != 3 && mode != 4 && !candidate.isDASHPair() {
+		candidate, alternates = a.preferHLSMaster(ctx, candidate, alternates)
+	}
 	pageTitle := candidate.PageTitle
 	subs := candidate.Subtitles
 	if len(subs) > 0 {
