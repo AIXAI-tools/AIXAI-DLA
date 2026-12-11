@@ -18,6 +18,8 @@ type parameterPreset struct {
 	Args  string
 }
 
+const defaultConcurrentFragments = "8"
+
 var parameterPresets = []parameterPreset{
 	{Label: "▼ 點選常用參數，會自動加入上方欄位", Args: ""},
 	{Label: "-x｜只擷取音訊（通常搭配「將音訊轉成 MP3」）", Args: "-x"},
@@ -35,7 +37,7 @@ var parameterPresets = []parameterPreset{
 	{Label: "--download-archive downloaded.txt｜記錄已下載項目，避免重複", Args: "--download-archive downloaded.txt"},
 	{Label: "--retries 10｜一般下載失敗時最多重試 10 次", Args: "--retries 10"},
 	{Label: "--fragment-retries 10｜片段下載失敗時最多重試 10 次", Args: "--fragment-retries 10"},
-	{Label: "--concurrent-fragments 4｜同時下載 4 個影音片段", Args: "--concurrent-fragments 4"},
+	{Label: "--concurrent-fragments 4｜片段同時下載數降為 4（預設 8）", Args: "--concurrent-fragments 4"},
 	{Label: "--limit-rate 5M｜將下載速度限制為每秒約 5 MiB", Args: "--limit-rate 5M"},
 	{Label: "--sleep-interval 2｜每個下載開始前等待 2 秒", Args: "--sleep-interval 2"},
 	{Label: "--restrict-filenames｜檔名只使用較安全的英數字元", Args: "--restrict-filenames"},
@@ -112,6 +114,19 @@ func userSetRetrySleep(extra []string) bool {
 	return false
 }
 
+// userSetConcurrentFragments reports whether the user supplied a fragment count.
+func userSetConcurrentFragments(extra []string) bool {
+	for _, tok := range extra {
+		if tok == "--" {
+			break
+		}
+		if tok == "--concurrent-fragments" || strings.HasPrefix(tok, "--concurrent-fragments=") || strings.HasPrefix(tok, "-N") {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *app) buildArgs(rawURL string, mode int, formatID, output string, cfg settings) ([]string, error) {
 	extra, err := splitArgs(cfg.ExtraArgs)
 	if err != nil {
@@ -139,6 +154,9 @@ func (a *app) buildArgs(rawURL string, mode int, formatID, output string, cfg se
 		"--retry-sleep", "fragment:exp=1:20",
 		"--ffmpeg-location", a.binDir,
 		"--js-runtimes", "deno:" + a.denoPath,
+	}
+	if mode != 3 && !cfg.SubtitlesOnly && !userSetConcurrentFragments(extra) {
+		args = append(args, "--concurrent-fragments", defaultConcurrentFragments)
 	}
 	args = append(args, a.ytDlpPluginArgs(rawURL)...)
 	if cookieFile := strings.TrimSpace(cfg.CookieFile); cookieFile != "" && validFile(cookieFile, 1) {

@@ -264,6 +264,7 @@ func TestBuildYtDlpInfoArgs(t *testing.T) {
 		// Must NOT contain download-only / side-file / stdout-polluting flags.
 		for _, forbidden := range []string{
 			"--continue", "--part", "--retries", "--fragment-retries", "--retry-sleep",
+			"--concurrent-fragments", "8",
 			"--http-chunk-size", "10M", "--write-subs", "--write-thumbnail", "--write-pages",
 			"--download-archive", "done.txt", "--limit-rate", "5M", "--print", "title", "--newline",
 		} {
